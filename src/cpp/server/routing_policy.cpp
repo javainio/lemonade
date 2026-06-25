@@ -176,10 +176,68 @@ void validate_match_condition(const json& matcher, const std::string& router_id,
             if (!value.is_boolean()) {
                 throw std::runtime_error(ctx + " '" + key + "' must be a boolean");
             }
+        } else if (key == "metadata") {
+            if (!value.is_object()) {
+                throw std::runtime_error(ctx + " 'metadata' must be an object");
+            }
+            if (!value.contains("field") || !value["field"].is_string()) {
+                throw std::runtime_error(ctx + " 'metadata' must contain a 'field' string");
+            }
         } else {
             throw std::runtime_error(ctx + " has unknown field: " + key);
         }
     }
+}
+
+const json* resolve_field(const json& root, const std::string& path) {
+    const json* current = &root;
+    std::istringstream stream(path);
+    std::string segment;
+    while (std::getline(stream, segment, '.')) {
+        if (!current->is_object() || !current->contains(segment)) return nullptr;
+        current = &(*current)[segment];
+    }
+    return current;
+}
+
+bool metadata_match(const json& matcher, const json& request) {
+    if (!matcher.contains("metadata") || !matcher["metadata"].is_object()) return true;
+    const auto& meta = matcher["metadata"];
+
+    if (!meta.contains("field") || !meta["field"].is_string()) return false;
+    const std::string field = meta["field"].get<std::string>();
+    const json* value = resolve_field(request, field);
+
+    if (meta.contains("exists")) {
+        if (!meta["exists"].is_boolean()) return false;
+        return (value != nullptr) == meta["exists"].get<bool>();
+    }
+
+    if (value == nullptr) return false;
+
+    if (meta.contains("equals")) {
+        return *value == meta["equals"];
+    }
+    if (meta.contains("in")) {
+        if (!meta["in"].is_array()) return false;
+        for (const auto& item : meta["in"]) {
+            if (*value == item) return true;
+        }
+        return false;
+    }
+    if (meta.contains("contains")) {
+        if (!value->is_string() || !meta["contains"].is_string()) return false;
+        return value->get<std::string>().find(meta["contains"].get<std::string>()) != std::string::npos;
+    }
+
+    // Integer comparisons (no floats — avoids locale and exact-comparison issues)
+    if (!value->is_number_integer()) return false;
+    int64_t v = value->get<int64_t>();
+    if (meta.contains("gte") && v < meta["gte"].get<int64_t>()) return false;
+    if (meta.contains("lte") && v > meta["lte"].get<int64_t>()) return false;
+    if (meta.contains("gt") && v <= meta["gt"].get<int64_t>()) return false;
+    if (meta.contains("lt") && v >= meta["lt"].get<int64_t>()) return false;
+    return true;
 }
 
 // Validate every rule's match condition and collect the regexes compiled along
@@ -243,6 +301,7 @@ bool match_condition(const json& matcher, const std::string& text, const json& r
     if (matcher.contains("has_images")) {
         if (routing_request_has_images(request) != matcher["has_images"].get<bool>()) return false;
     }
+    if (!metadata_match(matcher, request)) return false;
 
     return true;
 }

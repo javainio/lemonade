@@ -106,6 +106,21 @@ def _heuristic_config():
                         "match": {"min_chars": 2000},
                         "route_to": REMOTE_MODEL,
                     },
+                    {
+                        "id": "payment-stage",
+                        "match": {"metadata": {"field": "journey_stage", "equals": "payment"}},
+                        "route_to": REMOTE_MODEL,
+                    },
+                    {
+                        "id": "high-risk",
+                        "match": {"metadata": {"field": "risk_level", "gte": 3}},
+                        "route_to": REMOTE_MODEL,
+                    },
+                    {
+                        "id": "strict-consent",
+                        "match": {"metadata": {"field": "consent_level", "in": ["strict", "balanced"]}},
+                        "route_to": REMOTE_MODEL,
+                    },
                 ],
             }
         ],
@@ -320,6 +335,135 @@ class RouterEndpointTests(unittest.TestCase):
         self.assertEqual(status, 200, body)
         self.assertIn("lemonade_router_decisions_total", body)
         self.assertIn("lemonade_router_fallbacks_total", body)
+
+    def test_008_metadata_equals(self):
+        self.write_routers(_heuristic_config())
+        status, _headers, body = _http_post_json(
+            f"{self.base_url}/route",
+            {
+                "router": HEURISTIC_ROUTER,
+                "endpoint": "chat.completions",
+                "request": {
+                    "journey_stage": "payment",
+                    "messages": [{"role": "user", "content": "Hello."}],
+                },
+            },
+        )
+        self.assertEqual(status, 200, body)
+        result = json.loads(body)
+        self.assertEqual(result["decision"]["selected_model"], REMOTE_MODEL)
+        self.assertEqual(result["decision"]["rule"], "payment-stage")
+
+    def test_009_metadata_gte(self):
+        status, _headers, body = _http_post_json(
+            f"{self.base_url}/route",
+            {
+                "router": HEURISTIC_ROUTER,
+                "endpoint": "chat.completions",
+                "request": {
+                    "risk_level": 5,
+                    "messages": [{"role": "user", "content": "Hello."}],
+                },
+            },
+        )
+        self.assertEqual(status, 200, body)
+        result = json.loads(body)
+        self.assertEqual(result["decision"]["selected_model"], REMOTE_MODEL)
+        self.assertEqual(result["decision"]["rule"], "high-risk")
+
+    def test_010_metadata_in(self):
+        status, _headers, body = _http_post_json(
+            f"{self.base_url}/route",
+            {
+                "router": HEURISTIC_ROUTER,
+                "endpoint": "chat.completions",
+                "request": {
+                    "consent_level": "strict",
+                    "messages": [{"role": "user", "content": "Hello."}],
+                },
+            },
+        )
+        self.assertEqual(status, 200, body)
+        result = json.loads(body)
+        self.assertEqual(result["decision"]["selected_model"], REMOTE_MODEL)
+        self.assertEqual(result["decision"]["rule"], "strict-consent")
+
+    def test_011_metadata_missing_field_falls_through(self):
+        status, _headers, body = _http_post_json(
+            f"{self.base_url}/route",
+            {
+                "router": HEURISTIC_ROUTER,
+                "endpoint": "chat.completions",
+                "request": {
+                    "messages": [{"role": "user", "content": "Hello."}],
+                },
+            },
+        )
+        self.assertEqual(status, 200, body)
+        result = json.loads(body)
+        self.assertEqual(result["decision"]["selected_model"], LOCAL_MODEL)
+        self.assertEqual(result["decision"]["reason"], "default_model")
+
+    def test_012_metadata_gte_below_threshold_falls_through(self):
+        status, _headers, body = _http_post_json(
+            f"{self.base_url}/route",
+            {
+                "router": HEURISTIC_ROUTER,
+                "endpoint": "chat.completions",
+                "request": {
+                    "risk_level": 1,
+                    "messages": [{"role": "user", "content": "Hello."}],
+                },
+            },
+        )
+        self.assertEqual(status, 200, body)
+        result = json.loads(body)
+        # risk_level=1 < 3, so high-risk rule doesn't match; no consent_level either
+        self.assertEqual(result["decision"]["selected_model"], LOCAL_MODEL)
+        self.assertEqual(result["decision"]["reason"], "default_model")
+
+    def test_013_metadata_nested_field(self):
+        self.write_routers({
+            "version": 1,
+            "routers": [
+                {
+                    "id": HEURISTIC_ROUTER,
+                    "type": "heuristic",
+                    "description": "Test nested metadata",
+                    "endpoints": ["chat.completions"],
+                    "default_model": LOCAL_MODEL,
+                    "candidates": [
+                        {"model": LOCAL_MODEL},
+                        {"model": REMOTE_MODEL},
+                    ],
+                    "rules": [
+                        {
+                            "id": "nested-flag",
+                            "match": {"metadata": {"field": "context.flags.premium", "equals": True}},
+                            "route_to": REMOTE_MODEL,
+                        },
+                    ],
+                }
+            ],
+        })
+        status, _headers, body = _http_post_json(
+            f"{self.base_url}/route",
+            {
+                "router": HEURISTIC_ROUTER,
+                "endpoint": "chat.completions",
+                "request": {
+                    "context": {"flags": {"premium": True}},
+                    "messages": [{"role": "user", "content": "Hello."}],
+                },
+            },
+        )
+        self.assertEqual(status, 200, body)
+        result = json.loads(body)
+        self.assertEqual(result["decision"]["selected_model"], REMOTE_MODEL)
+        self.assertEqual(result["decision"]["rule"], "nested-flag")
+
+        # Restore default config for any subsequent tests
+        self.write_routers(_heuristic_config())
 
 
 if __name__ == "__main__":
